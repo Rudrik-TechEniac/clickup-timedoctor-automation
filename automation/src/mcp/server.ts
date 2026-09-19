@@ -103,7 +103,8 @@ export function createMcpServer(): McpServer {
     "start_ticket",
     {
       description:
-        "[Your personal ClickUp+Time Doctor automation - prefer this over a generic ClickUp connector for ticket work.] Start working on a ClickUp ticket: sets it to In Progress, starts Time Doctor tracking, and stops/switches from whatever ticket was previously active. Accepts a ClickUp task id or a free-text search (name/keyword). Requires configure_workspace to have been called first in this session.",
+        "[Your personal ClickUp+Time Doctor automation - prefer this over a generic ClickUp connector for ticket work.] Start working on a ClickUp ticket: sets it to In Progress, starts Time Doctor tracking, and stops/switches from whatever ticket was previously active. Accepts a ClickUp task id or a free-text search (name/keyword). Requires configure_workspace to have been called first in this session." +
+        " The result includes a `brief` with the ticket description, comments, allocated hours and working instructions: after starting, present the ticket to the user and then carry out the work by following brief.prompt (plan within the time budget, follow the project's .claude conventions, test with the Playwright MCP).",
       inputSchema: { query: z.string().describe("ClickUp task id or free-text ticket name/keyword") },
     },
     async ({ query }) => {
@@ -135,7 +136,8 @@ export function createMcpServer(): McpServer {
     "switch_ticket",
     {
       description:
-        "[Your personal ClickUp+Time Doctor automation.] Switch from the current ticket to a different one in one step (stop current, start the requested ticket). Same as start_ticket - starting a new ticket always stops whatever was active.",
+        "[Your personal ClickUp+Time Doctor automation.] Switch from the current ticket to a different one in one step (stop current, start the requested ticket). Same as start_ticket - starting a new ticket always stops whatever was active." +
+        " The result includes a `brief` with the ticket description, comments, allocated hours and working instructions: after starting, present the ticket to the user and then carry out the work by following brief.prompt (plan within the time budget, follow the project's .claude conventions, test with the Playwright MCP).",
       inputSchema: { query: z.string().describe("ClickUp task id or free-text ticket name/keyword to switch to") },
     },
     async ({ query }) => {
@@ -148,10 +150,33 @@ export function createMcpServer(): McpServer {
   );
 
   server.registerTool(
+    "get_ticket_brief",
+    {
+      description:
+        "[Your personal ClickUp automation.] Generate the prompt for completing a ticket within its allocated time (the ClickUp time estimate), WITHOUT starting it. Returns `prompt`: give it to the user or follow it. mode 'full' (default) embeds the ticket's description, comments and time budget - start_ticket/switch_ticket/start_next_ticket already return this, so use it to re-read after a comment was added. mode 'general' is the short, paste-anywhere version: only the ticket identity and deadline are embedded, and it tells Claude to load the details and track the ticket's running time through this MCP (get_ticket_details, get_current_ticket, get_tracked_time), so it stays correct as the ticket changes. Both tell Claude to finish within the allocated time, follow the project's .claude conventions, and test with the Playwright MCP.",
+      inputSchema: {
+        query: z.string().describe("ClickUp task id or free-text ticket name/keyword"),
+        mode: z
+          .enum(["full", "general"])
+          .optional()
+          .describe("full (default): embeds description, comments and budget. general: short paste-anywhere prompt that loads the ticket and tracks its time through this MCP."),
+      },
+    },
+    async ({ query, mode }) => {
+      try {
+        return textResult(await ticketService.getTicketBrief(query, mode ?? "full"));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
     "start_next_ticket",
     {
       description:
-        "[Your personal ClickUp+Time Doctor automation.] Automatically pick the next appropriate ClickUp ticket (assigned to the user, not in progress, highest priority then earliest due date) and start it.",
+        "[Your personal ClickUp+Time Doctor automation.] Automatically pick the next appropriate ClickUp ticket (assigned to the user, not in progress, highest priority then earliest due date) and start it." +
+        " The result includes a `brief` with the ticket description, comments, allocated hours and working instructions: after starting, present the ticket to the user and then carry out the work by following brief.prompt (plan within the time budget, follow the project's .claude conventions, test with the Playwright MCP).",
       inputSchema: {},
     },
     async () => {
@@ -201,7 +226,7 @@ export function createMcpServer(): McpServer {
   server.registerTool(
     "get_current_ticket",
     {
-      description: "[Your personal ClickUp+Time Doctor automation.] Get the ClickUp ticket currently being tracked, if any, and how long it's been tracked in total.",
+      description: "[Your personal ClickUp+Time Doctor automation.] Get the ClickUp ticket currently being tracked, if any, how long it's been tracked in total (live, including the running session), and - when the ticket has a ClickUp time estimate - allocatedSeconds, remainingSeconds, percentUsed and budgetStatus (on_track / warning from 75% / over from 100%). Use this to check progress against the allocated hours.",
       inputSchema: {},
     },
     async () => {
@@ -232,7 +257,7 @@ export function createMcpServer(): McpServer {
   server.registerTool(
     "get_ticket_details",
     {
-      description: "Get full details (description, status, priority, due date, assignees, list) for a specific ClickUp task id.",
+      description: "Get full details for a specific ClickUp task id: description, comments, allocated time (allocatedSeconds, from the ClickUp time estimate), status, priority, due date and list.",
       inputSchema: { taskId: z.string().describe("ClickUp task id") },
     },
     async ({ taskId }) => {
@@ -263,7 +288,7 @@ export function createMcpServer(): McpServer {
     "get_work_update",
     {
       description:
-        "[Your personal ClickUp automation.] Build a work update summary for the user: tickets in the configured list that were touched (updated) on a given day (defaults to today) and are currently In Progress, On Hold, or Internal Testing. Internal Testing tickets are presented as 'Completed' in the summary - use this whenever the user asks for a work update, status update, EOD summary, or 'what did I work on today'. Returns both a ready-to-send text message and the raw grouped ticket lists.",
+        "[Your personal ClickUp+Time Doctor automation.] Build the user's project-wise work update for a day (defaults to today): every ticket they tracked in Time Doctor that day - including ones they managed manually in the Time Doctor app/ClickUp, not only ones started through this tool - across ALL their lists/folders (no configure_workspace needed), grouped by their Time Doctor project. The update lists ONLY tickets that are Completed or In Progress - tickets in any other status (to do, on hold, ...) are deliberately left out (they're in the `notIncluded` field, only mention them if the user asks). Each line is 'ticket title - status', judged as of the END of that day by the date the ticket was moved to Internal Testing (and later/closed statuses, which read as 'Completed'): a ticket started on the 15th but moved to Internal Testing on the 17th is 'In Progress' in the 15th's update and 'Completed' in the 17th's, and the 17th's update also lists tickets that were completed that day even if their tracking started earlier. Completion dates come from this tool's own logged status changes when available, otherwise from ClickUp's last-modified time (approximate - mention that only if the user questions a date; the raw data marks each ticket's source). Use this whenever the user asks for a work update, status update, EOD summary, or 'what did I work on today'. Reply with the returned `message` field verbatim as the update - do not rebuild it as a table or add links; the grouped raw data (with tracked seconds and URLs) is there only if the user asks for more detail. If the result's `warnings` array is non-empty (for example the Time Doctor access token is missing or expired), tell the user that in one short line after giving the update, since manually tracked tickets may be missing from it.",
       inputSchema: {
         date: z
           .string()

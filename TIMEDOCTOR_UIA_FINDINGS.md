@@ -6,6 +6,7 @@
 |---|---|---|
 | Windows — named-element UIA control | **Not viable** | High — tested directly, multiple ways, conclusive negative |
 | Windows — coordinate-based automation | **Viable, working** | Confirmed end-to-end: add task + start, and stop, both tested live against the real app |
+| Linux — `xdotool` coordinate clicks (X11) | **Written, unverified** | None on real hardware. Bash scripts in `automation/scripts/linux/` follow the Windows/Mac design and pass tests against fake `xdotool`, but were never run on a Linux desktop. They refuse to click until calibrated (ONBOARDING.md, Linux section). X11 only: `xdotool` cannot drive Wayland. |
 | Mac — `System Events` coordinate clicks | **Not viable** | High — tested directly and conclusive: window move/resize via System Events works, but `click at`/`keystroke` fail hard with "osascript is not allowed assistive access" (kTCCServicePostEvent, a stricter non-promptable TCC gate). Reproduced identically on a remote-controlled session AND a genuinely local Terminal; NOT fixed by granting or resetting Accessibility/Automation permissions for Terminal or the calling app. |
 | Mac — `cliclick` (Homebrew, CGEvent-based) coordinate clicks | **Viable, working** | Confirmed end-to-end 2026-09-14 against the real live account: add task + start (with sidebar project selection), and stop, both tested live and visually verified via screenshot. Two real script bugs also found and fixed by this testing (see Mac section below). |
 

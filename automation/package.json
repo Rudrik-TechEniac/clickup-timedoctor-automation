@@ -5,10 +5,10 @@
   "description": "MCP-driven automation connecting Claude, ClickUp, and Time Doctor (Windows first; Mac to follow).",
   "type": "module",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "node init && tsc -p tsconfig.json",
     "mcp:stdio": "node --loader ts-node/esm src/mcpStdioEntry.ts",
     "server": "node --loader ts-node/esm src/httpEntry.ts",
-    "dev:server": "node --loader ts-node/esm --watch src/httpEntry.ts"
+    "dev:server": "node init && node --loader ts-node/esm --watch src/httpEntry.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",

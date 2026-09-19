@@ -1,6 +1,6 @@
-import { jsonStore, WorkSession } from "../store/jsonStore.js";
+import { jsonStore, WorkSession, EventLogEntry } from "../store/jsonStore.js";
 
-export type { WorkSession };
+export type { WorkSession, EventLogEntry };
 
 export const sessionService = {
   async getActive(): Promise<WorkSession | null> {
@@ -12,8 +12,13 @@ export const sessionService = {
     taskName: string;
     taskUrl: string;
     timedoctorOk: boolean;
+    timedoctorProject?: string | null;
   }): Promise<WorkSession> {
     return jsonStore.startSession(params);
+  },
+
+  async getSessionsStartedBetween(dayStart: Date, dayEnd: Date): Promise<WorkSession[]> {
+    return jsonStore.getSessionsStartedBetween(dayStart, dayEnd);
   },
 
   async stopActive(): Promise<WorkSession | null> {
@@ -28,5 +33,9 @@ export const sessionService = {
 export const eventLog = {
   async record(eventType: string, detail: Record<string, unknown>): Promise<void> {
     jsonStore.recordEvent(eventType, detail);
+  },
+
+  async list(eventType: string): Promise<EventLogEntry[]> {
+    return jsonStore.getEventsByType(eventType);
   },
 };

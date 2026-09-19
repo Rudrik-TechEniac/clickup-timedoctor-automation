@@ -2,3 +2,6 @@ node_modules/
 dist/
 .env
 data/
+
+# per-machine Linux calibration
+scripts/linux/td-calibration.local.sh

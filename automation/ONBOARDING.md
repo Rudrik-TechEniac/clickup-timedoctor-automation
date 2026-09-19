@@ -1,8 +1,8 @@
 # Setting this up on a teammate's own laptop
 
 This is a **per-user local instance** (see README.md) — there's no shared server.
-Each person runs their own full copy of this code on their own machine (Windows or
-Mac), with their own credentials, controlling their own logged-in Time Doctor app.
+Each person runs their own full copy of this code on their own machine (Windows, Mac or
+Linux), with their own credentials, controlling their own logged-in Time Doctor app.
 Nothing here is Rudrik-specific in the code itself; it's all in each person's own
 `.env` and one recalibration step below.
 
@@ -10,7 +10,8 @@ Nothing here is Rudrik-specific in the code itself; it's all in each person's ow
 separate **Mac section at the bottom** covers the same steps for Mac — but Mac's
 Time Doctor automation itself is unverified (written without any real Mac to test
 against; see `../TIMEDOCTOR_UIA_FINDINGS.md`). Everything else (ClickUp side, MCP
-registration, workspace config) is identical cross-platform.
+registration, workspace config) is identical cross-platform. A **Linux section** at the very
+bottom covers Linux (X11 only), also unverified on real hardware.
 
 ## 0. Get the code onto their machine
 
@@ -64,14 +65,15 @@ database server to install - this is one person, one machine, one file.
 | `CLICKUP_API_TOKEN` | Their own ClickUp identity | ClickUp → their avatar (bottom-left) → **Settings** → **Apps** → **API Token** → **Generate**. Must be their own login, not shared - this determines whose identity the automation acts as. |
 | `CLICKUP_TEAM_ID` | The company workspace ID (same for everyone) | Already known for this company: `3371638`. To find it independently: `curl -H "Authorization: <their token>" https://api.clickup.com/api/v2/team` |
 | `CLICKUP_ASSIGNEE_USER_ID` | **Their own** ClickUp user ID (scopes ticket search to their own work, not Rudrik's) | `curl -H "Authorization: <their token>" https://api.clickup.com/api/v2/user` → `user.id` in the response |
-| `TD_SCRIPTS_DIR` | Absolute path to *their own* `automation\scripts\windows` folder | Wherever the code ends up on their machine - will differ from Rudrik's path |
+| `TD_SCRIPTS_DIR` | Optional. Only set it to point the Time Doctor scripts somewhere non-standard | Leave it out: the server picks `scripts/windows`, `scripts/mac` or `scripts/linux` next to the code for the OS it runs on |
 | `TD_AUTOMATION_DISABLED` | Safety switch | `true` while testing ClickUp-only first, `false` once confirmed working, for real Time Doctor automation |
 | `STATUS_IN_PROGRESS` / `STATUS_IN_REVIEW` / `STATUS_TODO` | Real ClickUp status names used by the automatic start/stop flow | Check a real ticket's status dropdown in ClickUp, or once their token is set, ask Claude to call `get_available_statuses` on any ticket - status names can have surprising quirks like trailing spaces (`update_ticket_status`/`get_available_statuses` handle that robustly, but these `.env` defaults still need to roughly match) |
+| `TD_ACCESS_TOKEN` | Optional. Lets the work update include tickets they tracked **manually** in Time Doctor (not only ones started through this tool) | Open https://webapi.timedoctor.com/doc → click **Get Your Access Token** at the top → sign in → paste the token. Works for accounts that sign in at login.timedoctor.com (Time Doctor's legacy platform); Time Doctor 2 accounts use a different API this doesn't support. Without it the update still works but only covers tickets started through the tool (the result carries a warning saying so). Time Doctor task names must contain the ClickUp link (`title: https://app.clickup.com/t/<id>`) for tickets to be matched. |
 | `CLICKUP_WEBHOOK_SECRET` | Only needed if registering the ClickUp webhook | Optional - leave blank unless wiring up `/webhooks/clickup` |
 | `PORT` | Only needed if running the HTTP server (webhooks/remote MCP) | Not needed at all for Claude-Code-only usage (stdio MCP) |
 
 The three actually **required** for a Claude-Code-only setup (no webhooks, no HTTP
-server): `CLICKUP_API_TOKEN`, `CLICKUP_TEAM_ID`, `TD_SCRIPTS_DIR`.
+server): `CLICKUP_API_TOKEN` and `CLICKUP_TEAM_ID` (`TD_SCRIPTS_DIR` is optional - it defaults to the folder for your OS).
 Everything else has a working default or isn't needed for this usage mode. No
 database setup step - state lives in `data/state.json`, created automatically.
 
@@ -229,3 +231,72 @@ be worse).
 8. Update `TIMEDOCTOR_UIA_FINDINGS.md`'s Mac section and this file with the real
    verdict once tested, the same way the Windows section documents what was actually
    found.
+
+
+---
+
+# Linux setup
+
+Steps 0, 2, 4 and 5 are identical on Linux (same `npm install`, `.env`, `npm run build`,
+`claude mcp add`). Only prerequisites and Time Doctor calibration differ.
+
+**Status: unverified.** The Linux scripts (`automation/scripts/linux/*.sh`) were written on a
+Windows machine with no Linux desktop to test on. They were run against stand-in fake
+`xdotool`/`xclip`, which checks the logic (guards, click order, focus checks, JSON output) but
+**not** where anything lands in the real Time Doctor window. That is why they refuse to click until
+you calibrate (`TD_CALIBRATED=false` by default). ClickUp features, work sessions and work updates
+do not depend on this and work on Linux regardless.
+
+## Linux prerequisites
+
+- **An X11 (Xorg) desktop session.** Time Doctor's Linux app is understood to require Xorg (check
+  Time Doctor's current install notes), and `xdotool` cannot drive Wayland in any case. On Ubuntu,
+  choose "Ubuntu on Xorg" from the gear icon on the login screen. Claude Code must be started from a
+  terminal inside that desktop session (the scripts need `DISPLAY`).
+- **Time Doctor desktop app for Linux**, installed and logged in. It may need `libxcb-xinerama0`
+  (Debian/Ubuntu: `sudo apt install libxcb-xinerama0`).
+- **`xdotool`** (mouse/keyboard), **`xclip`** (paste via clipboard) and **`xwininfo`** (reads the
+  window position reliably):
+  - Debian/Ubuntu: `sudo apt install xdotool xclip x11-utils`
+  - Fedora: `sudo dnf install xdotool xclip xorg-x11-utils`
+  - Arch: `sudo pacman -S xdotool xclip xorg-xwininfo`
+- **One screenshot tool**: `maim` (recommended), `scrot` or ImageMagick (`import`).
+- `bash` (standard).
+- `TD_SCRIPTS_DIR` is not needed - the server uses `scripts/linux` automatically.
+
+## Linux calibration (required - scripts refuse to click without it)
+
+1. Open Time Doctor, log in, show the main dashboard window (not minimised to the tray).
+2. Run `bash automation/scripts/linux/td-screenshot-only.sh calibrate.png`. It moves/resizes the
+   window to `TD_WIN_W`x`TD_WIN_H` and saves a screenshot of just the window contents. It clicks
+   nothing. The result reports the size it actually got; if that differs from 1060x800 (small screen,
+   tiling window manager), set `TD_WIN_W`/`TD_WIN_H` to a size that fits, then re-run.
+3. Open the PNG in an image viewer that shows pixel coordinates. Read off, as pixels from the
+   image's top-left corner: the **Add Task** text field, the **Add + start (play)** button, the
+   **Stop** button that appears while a task is running, the **last project's row** in the left
+   sidebar once the list is scrolled to the bottom, and the **row height** between projects.
+4. Put them in a new file `automation/scripts/linux/td-calibration.local.sh` (git-ignored, so your
+   numbers don't clash with teammates'), using the variable names in `td-calibration.sh`:
+   ```bash
+   TD_CALIBRATED=true
+   TD_WIN_W=1060
+   TD_WIN_H=800
+   TD_ADD_TASK_FIELD_X=...      TD_ADD_TASK_FIELD_Y=...
+   TD_ADD_START_BUTTON_X=...    TD_ADD_START_BUTTON_Y=...
+   TD_STOP_BUTTON_X=...         TD_STOP_BUTTON_Y=...
+   TD_SIDEBAR_X=...  TD_SIDEBAR_LAST_ROW_Y=...  TD_SIDEBAR_ROW_HEIGHT=...
+   TD_SIDEBAR_SCROLL_X=...      TD_SIDEBAR_SCROLL_Y=...
+   TD_SIDEBAR_PROJECT_ORDER=("all" "my project" "another project")   # lowercase, top to bottom
+   ```
+   Setting `TD_CALIBRATED=true` is what lets the scripts click; set it back to `false` if step 5 shows it landing wrong.
+5. Test for real, watching the screen (this makes a real, deletable entry in your Time Doctor):
+   `bash automation/scripts/linux/td-add-and-start-task.sh "Test task" "https://example.com/test" "<real project>"`
+   then
+   `bash automation/scripts/linux/td-stop-current-task.sh`. Use the screenshots they write to
+   `automation/data/screenshots/` to check where it clicked, and adjust.
+6. If your window manager ignores window move/resize, or reports a different origin, the scripts fail
+   with a clear message rather than click - report that so the scripts can be adapted.
+
+Common failures: "No DISPLAY" (not started from a desktop terminal), "Wayland session" (switch to
+Xorg), "Missing 'xdotool'" (install as above), "Refusing to act: Time Doctor isn't the focused
+window" (you were using another app; nothing was clicked).

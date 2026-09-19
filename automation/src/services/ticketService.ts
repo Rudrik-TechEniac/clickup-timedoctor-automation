@@ -1,5 +1,7 @@
-import { clickup, ClickUpTask } from "../clickup/client.js";
+import { clickup, ClickUpTask, ClickUpComment } from "../clickup/client.js";
+import { buildTicketBrief, buildGeneralPrompt, budgetProgress } from "./ticketBrief.js";
 import { startTimeDoctorTracking, stopTimeDoctorTracking } from "../timedoctor/index.js";
+import { getTrackedTasksForDay, extractClickUpTaskId, cleanTaskTitle } from "../timedoctor/timedoctorApi.js";
 import { sessionService } from "./sessionService.js";
 import { eventLog } from "./sessionService.js";
 import { config } from "../config.js";
@@ -64,6 +66,24 @@ function summarizeTask(t: ClickUpTask) {
     dueDate: t.due_date,
     list: t.list?.name,
   };
+}
+
+/**
+ * Fetches the ticket fresh (title, description, time estimate) plus its comments and builds the
+ * working brief. Best-effort by design: a failure here must never undo a ticket start that already
+ * happened (status changed, Time Doctor running), so it reports the problem instead of throwing.
+ */
+async function makeBrief(taskId: string, mode: "full" | "general" = "full") {
+  try {
+    const [task, comments, trackedSeconds] = await Promise.all([
+      clickup.getTask(taskId),
+      clickup.getTaskComments(taskId).catch(() => [] as ClickUpComment[]),
+      sessionService.totalSecondsForTask(taskId),
+    ]);
+    return mode === "general" ? buildGeneralPrompt(task, trackedSeconds) : buildTicketBrief(task, comments, trackedSeconds);
+  } catch (err) {
+    return { error: `Could not build the ticket brief: ${err instanceof Error ? err.message : String(err)}` };
+  }
 }
 
 function requireConfig(): WorkspaceConfig {
@@ -148,20 +168,45 @@ export const ticketService = {
   },
 
   async getTicketDetails(taskId: string) {
-    const task = await clickup.getTask(taskId);
-    return summarizeTask(task);
+    const [task, comments] = await Promise.all([
+      clickup.getTask(taskId),
+      clickup.getTaskComments(taskId).catch(() => [] as ClickUpComment[]),
+    ]);
+    const allocatedSeconds = task.time_estimate ? Math.round(Number(task.time_estimate) / 1000) : null;
+    return {
+      ...summarizeTask(task),
+      description: (task.text_content ?? task.description ?? "").trim(),
+      allocatedSeconds,
+      comments: comments.map((c) => ({
+        author: c.user?.username ?? null,
+        date: c.date ? new Date(Number(c.date)).toISOString() : null,
+        text: (c.comment_text ?? "").trim(),
+      })),
+    };
+  },
+
+  /** The working brief (description, comments, time budget, instructions) for any ticket, without starting it. */
+  async getTicketBrief(query: string, mode: "full" | "general" = "full") {
+    const task = await resolveTicket(query);
+    return makeBrief(task.id, mode);
   },
 
   async getCurrentTicket() {
     const active = await sessionService.getActive();
     if (!active) return null;
     const trackedSeconds = await sessionService.totalSecondsForTask(active.clickup_task_id);
+    // Allocation is best-effort: if ClickUp can't be reached the tracked time is still reported.
+    const estimateMs = await clickup
+      .getTask(active.clickup_task_id)
+      .then((t) => (t.time_estimate ? Number(t.time_estimate) : null))
+      .catch(() => null);
     return {
       taskId: active.clickup_task_id,
       taskName: active.task_name,
       taskUrl: active.task_url,
       startedAt: active.started_at,
       trackedSecondsTotal: trackedSeconds,
+      ...budgetProgress(estimateMs ? Math.round(estimateMs / 1000) : null, trackedSeconds),
     };
   },
 
@@ -183,6 +228,7 @@ export const ticketService = {
     // whitespace/casing quirks in their actual stored status names (see resolveStatusName).
     const realInProgressStatus = await clickup.resolveStatusName(task.list.id, config.statusInProgress);
     const updated = await clickup.updateTaskStatus(task.id, realInProgressStatus);
+    await eventLog.record("ticket_status_updated", { taskId: task.id, status: realInProgressStatus, via: "start_ticket" });
 
     const tdResult = await startTimeDoctorTracking(task.name, task.url, cfg.timedoctorProject);
     await sessionService.start({
@@ -190,6 +236,7 @@ export const ticketService = {
       taskName: task.name,
       taskUrl: task.url,
       timedoctorOk: tdResult.success,
+      timedoctorProject: cfg.timedoctorProject,
     });
 
     await eventLog.record("ticket_started", {
@@ -199,8 +246,11 @@ export const ticketService = {
       timedoctorProject: cfg.timedoctorProject,
     });
 
+    const brief = await makeBrief(task.id);
+
     return {
       task: summarizeTask(updated),
+      brief,
       switchedFrom: stoppedTask
         ? { ...stoppedTask, durationSeconds }
         : null,
@@ -224,6 +274,7 @@ export const ticketService = {
     const currentTask = await clickup.getTask(active.clickup_task_id);
     const realInReviewStatus = await clickup.resolveStatusName(currentTask.list.id, config.statusInReview);
     const updated = await clickup.updateTaskStatus(active.clickup_task_id, realInReviewStatus);
+    await eventLog.record("ticket_status_updated", { taskId: active.clickup_task_id, status: realInReviewStatus, via: "stop_ticket" });
 
     await eventLog.record("ticket_stopped", {
       taskId: active.clickup_task_id,
@@ -275,7 +326,7 @@ export const ticketService = {
       stoppedTracking = { durationSeconds: stopped?.duration_seconds ?? null, timedoctorOk: tdResult.success };
     }
 
-    await eventLog.record("ticket_status_updated", { taskId: task.id, status: match.status });
+    await eventLog.record("ticket_status_updated", { taskId: task.id, status: match.status, via: "update_ticket_status" });
 
     return {
       task: summarizeTask(updated),
@@ -317,16 +368,47 @@ export const ticketService = {
   },
 
   /**
-   * Builds a "work update" summary: tickets in the configured list that are currently
-   * In Progress, On Hold, or Internal Testing AND were last updated on the given day
-   * (defaults to today, local time) - i.e. tickets actually touched that day, not
-   * everything that happens to be sitting in those statuses indefinitely. Internal
-   * Testing is presented as "Completed" in the summary - per the user's instruction,
-   * writing this update is itself treated as the completion signal for that status.
+   * Builds a project-wise "work update" for a day (defaults to today, local time).
+   *
+   * Sources: (1) the local work-session log - tickets STARTED in Time Doctor through
+   * this tool that day (attributed by session start time, so a ticket left running
+   * overnight isn't repeated on later days); and (2) Time Doctor's own worklog for the
+   * day (when TD_ACCESS_TOKEN is set), which adds tickets managed MANUALLY, matched to
+   * ClickUp by the link in the Time Doctor task name, and supplies the real tracked
+   * time and the real Time Doctor project. Not a ClickUp status/date query.
+   * That's what makes it cover every list/folder the person worked in without needing
+   * configure_workspace, and it's why a ticket that merely sits in "in progress" without
+   * having been tracked doesn't show up. (start_ticket sets the ticket to In Progress
+   * and starts Time Doctor together, so "moved to in progress and started in Time
+   * Doctor" is exactly "has a session".)
+   *
+   * Grouped by the Time Doctor project each session was filed under; sessions recorded
+   * before that field existed fall back to the ticket's ClickUp folder name.
+   * Status is judged as of the END OF THE REQUESTED DAY, using the date each ticket
+   * entered a completed-type status (internal testing, later stages, or closed - the
+   * user treats internal testing as "Completed"). A ticket started on the 15th but only
+   * moved to internal testing on the 17th reads "In Progress" in the 15th's update and
+   * "Completed" in the 17th's - and the 17th's update also lists it even though no
+   * Time Doctor session started that day, since that's the day it was completed.
+   *
+   * The completion date comes from, in order:
+   *   1. Our own log of status changes made through this tool (exact).
+   *   2. The ticket's ClickUp last-modified time, when it currently sits in a completed
+   *      status and we have no logged change (APPROXIMATE - ClickUp's time-in-status
+   *      history isn't available on this plan, and any later edit to the ticket, even
+   *      after it reached internal testing, moves last-modified forward).
+   * Completions are only looked for among tickets tracked in the last 30 days.
    */
   async getWorkUpdate(date?: string) {
-    const cfg = requireConfig();
-    const targetDate = date ? new Date(date) : new Date();
+    let targetDate: Date;
+    if (date) {
+      // Parse YYYY-MM-DD as a LOCAL date - new Date("YYYY-MM-DD") is UTC midnight,
+      // which lands on the previous day in any timezone west of UTC.
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date.trim());
+      targetDate = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(date);
+    } else {
+      targetDate = new Date();
+    }
     if (isNaN(targetDate.getTime())) {
       throw new TicketNotFoundError(`(invalid date "${date}" - use YYYY-MM-DD)`);
     }
@@ -334,44 +416,240 @@ export const ticketService = {
     const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
     const dateLabel = `${dayStart.getFullYear()}-${String(dayStart.getMonth() + 1).padStart(2, "0")}-${String(dayStart.getDate()).padStart(2, "0")}`;
 
-    const tasks = await clickup.searchTasksInList(cfg.clickupListId);
+    const LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
+    const dayStartMs = dayStart.getTime();
+    const dayEndMs = dayEnd.getTime();
+    const ymd = (ms: number) => {
+      const d = new Date(ms);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    };
+
+    // Every ticket tracked in the lookback window is a candidate: it appears if a session
+    // started on the day, OR if it entered a completed status on the day.
+    const sessions = await sessionService.getSessionsStartedBetween(new Date(dayStartMs - LOOKBACK_MS), dayEnd);
+    sessions.sort((a, b) => new Date(a.started_at).getTime() - new Date(b.started_at).getTime());
+    const byTask = new Map<
+      string,
+      {
+        id: string;
+        name: string;
+        url: string;
+        project: string | null;
+        seconds: number;
+        firstStartOnDay: number | null;
+        // Time Doctor itself reports time tracked on this ticket that day.
+        tdTracked: boolean;
+      }
+    >();
+    for (const s of sessions) {
+      const startMs = new Date(s.started_at).getTime();
+      const onDay = startMs >= dayStartMs && startMs < dayEndMs;
+      let agg = byTask.get(s.clickup_task_id);
+      if (!agg) {
+        agg = { id: s.clickup_task_id, name: s.task_name, url: s.task_url, project: null, seconds: 0, firstStartOnDay: null, tdTracked: false };
+        byTask.set(s.clickup_task_id, agg);
+      }
+      // Sessions are ascending, so the latest one with a project wins - i.e. the day's own
+      // session if there is one, else the most recent earlier one.
+      if (s.timedoctor_project) agg.project = s.timedoctor_project;
+      if (onDay) {
+        const end = Math.min(s.stopped_at ? new Date(s.stopped_at).getTime() : Date.now(), dayEndMs);
+        agg.seconds += Math.max(0, Math.floor((end - startMs) / 1000));
+        if (agg.firstStartOnDay === null) agg.firstStartOnDay = startMs;
+      }
+    }
+
+    // Time Doctor's own record of what was tracked that day. This is what brings in tickets
+    // managed manually (started in the Time Doctor app / moved in ClickUp by hand), not just
+    // ones started through this tool. Best-effort: if it can't be read, the update falls back
+    // to the local session log and says so in `warnings` rather than silently dropping tickets.
+    const warnings: string[] = [];
+    const otherTimeDoctorTasks: { name: string; project: string | null; minutes: number }[] = [];
+    if (!config.tdAccessToken) {
+      warnings.push("TD_ACCESS_TOKEN isn't set, so tickets tracked manually in Time Doctor are not included.");
+    } else {
+      try {
+        for (const td of await getTrackedTasksForDay(dateLabel)) {
+          const clickupId = extractClickUpTaskId(td.taskName);
+          if (!clickupId) {
+            // Not a ClickUp ticket (a meeting, admin time, ...) - not part of a ticket update.
+            otherTimeDoctorTasks.push({
+              name: cleanTaskTitle(td.taskName),
+              project: td.projectName,
+              minutes: Math.round(td.seconds / 60),
+            });
+            continue;
+          }
+          let agg = byTask.get(clickupId);
+          if (!agg) {
+            agg = {
+              id: clickupId,
+              name: cleanTaskTitle(td.taskName),
+              url: `https://app.clickup.com/t/${clickupId}`,
+              project: null,
+              seconds: 0,
+              firstStartOnDay: null,
+              tdTracked: false,
+            };
+            byTask.set(clickupId, agg);
+          }
+          // The same ticket can exist as more than one Time Doctor task: add their time up, and
+          // take the project from the first. Time Doctor's figures are the real tracked time and
+          // its project is the real project, so they replace what the session log estimated.
+          const alreadySeen = agg.tdTracked;
+          agg.seconds = alreadySeen ? agg.seconds + td.seconds : td.seconds;
+          if (!alreadySeen && td.projectName) agg.project = td.projectName;
+          agg.tdTracked = true;
+        }
+      } catch (err) {
+        warnings.push(
+          `Couldn't read Time Doctor (${err instanceof Error ? err.message : "unknown error"}), so tickets tracked manually there may be missing.`
+        );
+      }
+    }
+
+    // Current ClickUp state per ticket. A failed lookup (deleted ticket, lost access)
+    // must not sink the whole update - that ticket just gets a neutral label.
+    const candidates = [...byTask.values()];
+    const liveTasks = await Promise.all(candidates.map((t) => clickup.getTask(t.id).catch(() => null)));
 
     const normalize = (s: string) => s.trim().toLowerCase();
-    const touchedToday = tasks.filter((t) => {
-      if (!["in progress", "on hold", "internal testing"].includes(normalize(t.status.status))) {
-        return false;
+    // "Completed" statuses: the user's internal testing (and stages beyond it), plus
+    // whatever STATUS_IN_REVIEW is configured as, since stop_ticket moves tickets there.
+    const COMPLETED_STATUSES = new Set([
+      "internal testing",
+      "user testing",
+      "ready for live",
+      "complete",
+      normalize(config.statusInReview),
+    ]);
+    const isDoneName = (status: string) => COMPLETED_STATUSES.has(normalize(status));
+
+    // Exact status changes made through this tool - the last one per ticket.
+    const lastLogged = new Map<string, { status: string; at: number }>();
+    for (const e of await eventLog.list("ticket_status_updated")) {
+      const taskId = String(e.detail.taskId ?? "");
+      const status = String(e.detail.status ?? "");
+      if (taskId && status) lastLogged.set(taskId, { status, at: new Date(e.created_at).getTime() });
+    }
+
+    const statusLabel = (task: ClickUpTask | null, completedAt: number | null): string => {
+      if (!task) return "Worked on";
+      const key = normalize(task.status.status);
+      if (isDoneName(task.status.status) || task.status.type === "closed") {
+        // Completed as of the end of the requested day only if it got there by then.
+        return completedAt === null || completedAt < dayEndMs ? "Completed" : "In Progress";
       }
-      if (!t.date_updated) return false;
-      const updated = new Date(Number(t.date_updated));
-      return updated >= dayStart && updated < dayEnd;
-    });
-
-    const inProgress = touchedToday.filter((t) => normalize(t.status.status) === "in progress");
-    const onHold = touchedToday.filter((t) => normalize(t.status.status) === "on hold");
-    const completed = touchedToday.filter((t) => normalize(t.status.status) === "internal testing");
-
-    const STATUS_LABELS: Record<string, string> = {
-      "in progress": "In Progress",
-      "on hold": "On Hold",
-      "internal testing": "Completed",
+      if (key === "in progress") return "In Progress";
+      if (key === "on hold") return "On Hold";
+      return task.status.status;
     };
-    const displayStatus = (t: ClickUpTask) => STATUS_LABELS[normalize(t.status.status)] ?? t.status.status;
 
-    const lines = [inProgress, onHold, completed]
-      .flat()
-      .map((t) => `${t.name} - ${displayStatus(t)}`);
-
-    const message =
-      lines.length === 0
-        ? `No ticket activity found for ${dateLabel} in the configured list.`
-        : `Work update - ${dateLabel}\n\n${lines.join("\n")}`;
-
-    return {
-      date: dateLabel,
-      inProgress: inProgress.map(summarizeTask),
-      onHold: onHold.map(summarizeTask),
-      completed: completed.map(summarizeTask),
-      message,
+    // Project fallback for older sessions: the ticket's ClickUp folder (cached per list).
+    const folderCache = new Map<string, Promise<string | null>>();
+    const folderFor = (listId: string) => {
+      if (!folderCache.has(listId)) {
+        folderCache.set(
+          listId,
+          clickup.getListContext(listId).then((c) => c.folderName?.trim() || c.name).catch(() => null)
+        );
+      }
+      return folderCache.get(listId)!;
     };
+
+    type Entry = {
+      id: string;
+      name: string;
+      url: string;
+      status: string;
+      trackedSeconds: number;
+      startedOnDay: boolean;
+      completedOn: string | null;
+      completedOnSource: "logged" | "clickup last-modified (approximate)" | null;
+      sortKey: number;
+      project: string;
+    };
+    const entries: Entry[] = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const t = candidates[i];
+      const live = liveTasks[i];
+
+      // When did it enter a completed status? Only meaningful if it's in one now.
+      let completedAt: number | null = null;
+      let completedOnSource: Entry["completedOnSource"] = null;
+      if (live && (isDoneName(live.status.status) || live.status.type === "closed")) {
+        const lg = lastLogged.get(t.id);
+        if (lg && isDoneName(lg.status)) {
+          completedAt = lg.at;
+          completedOnSource = "logged";
+        } else if (live.date_updated) {
+          completedAt = Number(live.date_updated);
+          completedOnSource = "clickup last-modified (approximate)";
+        }
+      }
+
+      const startedOnDay = t.firstStartOnDay !== null || t.tdTracked;
+      const completedOnDay = completedAt !== null && completedAt >= dayStartMs && completedAt < dayEndMs;
+      if (!startedOnDay && !completedOnDay) continue;
+
+      const project = t.project?.trim() || (live ? await folderFor(live.list.id) : null) || "Other";
+      entries.push({
+        id: t.id,
+        name: live?.name ?? t.name,
+        url: live?.url ?? t.url,
+        status: statusLabel(live, completedAt),
+        trackedSeconds: t.seconds,
+        startedOnDay,
+        completedOn: completedAt !== null ? ymd(completedAt) : null,
+        completedOnSource,
+        // Tickets started through this tool sort by start time; tickets known only from Time
+        // Doctor (no start time) follow them.
+        sortKey: t.firstStartOnDay ?? (t.tdTracked ? dayEndMs : completedAt) ?? 0,
+        project,
+      });
+    }
+
+    // The update lists ONLY Completed and In Progress tickets. Anything else that was tracked
+    // (to do, on hold, ...) stays out of the message but is returned in `notIncluded`, so it
+    // isn't silently lost. A ticket whose ClickUp status couldn't be read can't be classified
+    // at all, so that gets a warning.
+    const REPORTED = new Set(["Completed", "In Progress"]);
+    const reported = entries.filter((e) => REPORTED.has(e.status));
+    const notIncluded = entries
+      .filter((e) => !REPORTED.has(e.status))
+      .map((e) => ({ name: e.name, status: e.status, project: e.project, minutes: Math.round(e.trackedSeconds / 60) }));
+    const unresolved = entries.filter((e) => e.status === "Worked on").length;
+    if (unresolved > 0) {
+      warnings.push(`${unresolved} ticket(s) couldn't be looked up in ClickUp, so their status is unknown and they were left out of the update.`);
+    }
+
+    if (reported.length === 0) {
+      return {
+        date: dateLabel,
+        projects: [],
+        message: `No completed or in-progress tickets found for ${dateLabel}.`,
+        warnings,
+        notIncluded,
+        otherTimeDoctorTasks,
+      };
+    }
+
+    // Group by project in first-seen order (case-insensitive key, first spelling kept);
+    // tickets started that day come in start order, then tickets only completed that day.
+    reported.sort((a, b) => Number(b.startedOnDay) - Number(a.startedOnDay) || a.sortKey - b.sortKey);
+    const groups = new Map<string, { project: string; tickets: Omit<Entry, "project" | "sortKey">[] }>();
+    for (const { project, sortKey: _sortKey, ...ticket } of reported) {
+      const key = normalize(project);
+      if (!groups.has(key)) groups.set(key, { project, tickets: [] });
+      groups.get(key)!.tickets.push(ticket);
+    }
+
+    const projects = [...groups.values()];
+    const message = [
+      `Work update - ${dateLabel}`,
+      ...projects.map((g) => [g.project, ...g.tickets.map((t) => `${t.name} - ${t.status}`)].join("\n")),
+    ].join("\n\n");
+
+    return { date: dateLabel, projects, message, warnings, notIncluded, otherTimeDoctorTasks };
   },
 };

@@ -24,6 +24,9 @@ export interface WorkSession {
   duration_seconds: number | null;
   status: "active" | "stopped";
   timedoctor_automation_ok: boolean;
+  // Time Doctor project this session was filed under. Optional because sessions
+  // recorded before this field existed don't have it - callers must handle undefined.
+  timedoctor_project?: string | null;
 }
 
 export interface EventLogEntry {
@@ -71,6 +74,7 @@ export const jsonStore = {
     taskName: string;
     taskUrl: string;
     timedoctorOk: boolean;
+    timedoctorProject?: string | null;
   }): WorkSession {
     const data = load();
     const session: WorkSession = {
@@ -83,6 +87,7 @@ export const jsonStore = {
       duration_seconds: null,
       status: "active",
       timedoctor_automation_ok: params.timedoctorOk,
+      timedoctor_project: params.timedoctorProject ?? null,
     };
     data.sessions.push(session);
     save(data);
@@ -103,6 +108,20 @@ export const jsonStore = {
     return active;
   },
 
+  /**
+   * Sessions that STARTED within [dayStart, dayEnd). Deliberately by start time, not
+   * "overlaps the day": a ticket left running overnight (started the 13th, switched off
+   * the 15th) was worked on the 13th - counting it for every day it stayed open would
+   * put tickets in updates for days nobody touched them.
+   */
+  getSessionsStartedBetween(dayStart: Date, dayEnd: Date): WorkSession[] {
+    const data = load();
+    return data.sessions.filter((s) => {
+      const start = new Date(s.started_at).getTime();
+      return start >= dayStart.getTime() && start < dayEnd.getTime();
+    });
+  },
+
   totalSecondsForTask(taskId: string): number {
     const data = load();
     let total = 0;
@@ -115,6 +134,10 @@ export const jsonStore = {
       }
     }
     return total;
+  },
+
+  getEventsByType(eventType: string): EventLogEntry[] {
+    return load().events.filter((e) => e.event_type === eventType);
   },
 
   recordEvent(eventType: string, detail: Record<string, unknown>): void {

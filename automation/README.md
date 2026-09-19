@@ -1,4 +1,4 @@
-# ClickUp + Time Doctor Automation (Windows + Mac)
+# ClickUp + Time Doctor Automation (Windows + Mac + Linux)
 
 MCP server + backend that lets Claude manage ClickUp tickets and Time Doctor
 tracking together: start/stop/switch tickets, auto-pick the next ticket, and
@@ -11,6 +11,8 @@ in a session with no actual Mac access, and its scripts refuse to run
 (`CALIBRATED = false`) until someone measures real coordinates on an actual Mac. See
 `../TIMEDOCTOR_UIA_FINDINGS.md`'s Mac section and this file's Mac setup below before
 relying on it.
+
+**Linux** (`scripts/linux/`, X11 sessions only) is likewise written but unverified on real hardware, and refuses to click until calibrated - see the Linux section of `ONBOARDING.md`.
 
 ## Per-user local instance model
 

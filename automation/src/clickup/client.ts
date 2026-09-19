@@ -11,9 +11,18 @@ export interface ClickUpTask {
   priority: { priority: string; id: string } | null;
   due_date: string | null;
   date_updated: string | null;
+  /** Allocated time in milliseconds, or null when no estimate is set. */
+  time_estimate?: number | string | null;
   assignees: { id: number; username: string; email: string }[];
   url: string;
   list: { id: string; name: string };
+}
+
+export interface ClickUpComment {
+  comment_text?: string;
+  user?: { username?: string };
+  /** Unix ms timestamp, as a string. */
+  date?: string;
 }
 
 class ClickUpError extends Error {
@@ -59,6 +68,12 @@ export interface ClickUpList {
 export const clickup = {
   async getTask(taskId: string): Promise<ClickUpTask> {
     return request<ClickUpTask>("GET", `/task/${taskId}`);
+  },
+
+  /** Comments on a task, sorted oldest first. */
+  async getTaskComments(taskId: string): Promise<ClickUpComment[]> {
+    const result = await request<{ comments?: ClickUpComment[] }>("GET", `/task/${taskId}/comment`);
+    return [...(result.comments ?? [])].sort((a, b) => Number(a.date ?? 0) - Number(b.date ?? 0));
   },
 
   /**
@@ -156,6 +171,15 @@ export const clickup = {
       `/list/${listId}`
     );
     return detail.statuses;
+  },
+
+  /** A list's own name plus the folder it lives in (used to label tickets by project). */
+  async getListContext(listId: string): Promise<{ name: string; folderName: string | null }> {
+    const detail = await request<{ name: string; folder?: { name: string } }>(
+      "GET",
+      `/list/${listId}`
+    );
+    return { name: detail.name, folderName: detail.folder?.name ?? null };
   },
 
   /**
